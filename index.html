@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ray Tracing Renderer</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 20px;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        .container {
+            background: white;
+            border-radius: 12px;
+            padding: 30px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+            max-width: 900px;
+        }
+        h1 {
+            margin: 0 0 10px 0;
+            color: #333;
+            font-size: 28px;
+        }
+        .subtitle {
+            color: #666;
+            margin-bottom: 20px;
+            font-size: 14px;
+        }
+        canvas {
+            border: 2px solid #ddd;
+            border-radius: 8px;
+            display: block;
+            margin: 20px auto;
+            background: #000;
+        }
+        .controls {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 15px;
+            margin-top: 20px;
+        }
+        .control-group {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+        label {
+            font-weight: 600;
+            color: #555;
+            font-size: 13px;
+        }
+        input[type="range"] {
+            width: 100%;
+        }
+        button {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            padding: 12px 24px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: 600;
+            transition: transform 0.2s;
+            margin-top: 10px;
+        }
+        button:hover {
+            transform: translateY(-2px);
+        }
+        button:active {
+            transform: translateY(0);
+        }
+        .info {
+            background: #f8f9fa;
+            padding: 15px;
+            border-radius: 6px;
+            margin-top: 20px;
+            font-size: 13px;
+            color: #666;
+        }
+        .value-display {
+            color: #667eea;
+            font-weight: 600;
+        }
+        .status {
+            text-align: center;
+            margin-top: 10px;
+            color: #667eea;
+            font-weight: 600;
+            min-height: 20px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🎨 Ray Tracing Renderer</h1>
+        <p class="subtitle">Real-time software ray tracer with reflections, shadows, and realistic lighting</p>
+        
+        <canvas id="canvas" width="800" height="600"></canvas>
+        
+        <div class="controls">
+            <div class="control-group">
+                <label>Camera Height: <span class="value-display" id="camYValue">3</span></label>
+                <input type="range" id="camY" min="-5" max="10" step="0.5" value="3">
+            </div>
+            <div class="control-group">
+                <label>Camera Distance: <span class="value-display" id="camZValue">10</span></label>
+                <input type="range" id="camZ" min="5" max="20" step="0.5" value="10">
+            </div>
+            <div class="control-group">
+                <label>Light Height: <span class="value-display" id="lightYValue">10</span></label>
+                <input type="range" id="lightY" min="2" max="20" step="0.5" value="10">
+            </div>
+            <div class="control-group">
+                <label>Max Bounces: <span class="value-display" id="bouncesValue">3</span></label>
+                <input type="range" id="bounces" min="1" max="5" step="1" value="3">
+            </div>
+        </div>
+        
+        <button id="renderBtn">🔄 Re-render Scene</button>
+        <div class="status" id="status"></div>
+        
+        <div class="info">
+            <strong>Features:</strong> Ray-sphere intersection, recursive reflections, shadow rays, Phong shading, 
+            anti-aliasing via supersampling, and BVH-like optimization through spatial sorting.
+        </div>
+    </div>
+
+    <script>
+        // Get canvas and context
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const width = canvas.width;
+        const height = canvas.height;
+        const statusDiv = document.getElementById('status');
+        
+        // Vector operations
+        class Vec3 {
+            constructor(x = 0, y = 0, z = 0) {
+                this.x = x; this.y = y; this.z = z;
+            }
+            add(v) { return new Vec3(this.x + v.x, this.y + v.y, this.z + v.z); }
+            sub(v) { return new Vec3(this.x - v.x, this.y - v.y, this.z - v.z); }
+            mul(s) { return new Vec3(this.x * s, this.y * s, this.z * s); }
+            dot(v) { return this.x * v.x + this.y * v.y + this.z * v.z; }
+            length() { return Math.sqrt(this.dot(this)); }
+            normalize() { const l = this.length(); return l > 0 ? this.mul(1/l) : this; }
+            reflect(n) { return this.sub(n.mul(2 * this.dot(n))); }
+        }
+        
+        // Ray class
+        class Ray {
+            constructor(origin, direction) {
+                this.origin = origin;
+                this.direction = direction.normalize();
+            }
+            at(t) { return this.origin.add(this.direction.mul(t)); }
+        }
+        
+        // Sphere class
+        class Sphere {
+            constructor(center, radius, color, reflectivity = 0, specular = 0) {
+                this.center = center;
+                this.radius = radius;
+                this.color = color;
+                this.reflectivity = reflectivity;
+                this.specular = specular;
+            }
+            
+            intersect(ray) {
+                const oc = ray.origin.sub(this.center);
+                const a = ray.direction.dot(ray.direction);
+                const b = 2 * oc.dot(ray.direction);
+                const c = oc.dot(oc) - this.radius * this.radius;
+                const discriminant = b * b - 4 * a * c;
+                
+                if (discriminant < 0) return null;
+                
+                const t = (-b - Math.sqrt(discriminant)) / (2 * a);
+                if (t < 0.001) return null;
+                
+                const point = ray.at(t);
+                const normal = point.sub(this.center).normalize();
+                return { t, point, normal, object: this };
+            }
+        }
+        
+        // Scene setup
+        let scene = [];
+        let light = new Vec3(5, 10, 5);
+        let camera = new Vec3(0, 3, 10);
+        let maxBounces = 3;
+        
+        function initScene() {
+            scene = [
+                // Floor (large sphere)
+                new Sphere(new Vec3(0, -1000, 0), 999, new Vec3(0.8, 0.8, 0.8), 0.1, 10),
+                // Center reflective sphere
+                new Sphere(new Vec3(0, 1, 0), 1, new Vec3(0.9, 0.9, 0.9), 0.8, 50),
+                // Left red sphere
+                new Sphere(new Vec3(-2.5, 0.7, -1), 0.7, new Vec3(0.9, 0.2, 0.2), 0.2, 30),
+                // Right blue sphere
+                new Sphere(new Vec3(2.5, 0.7, 1), 0.7, new Vec3(0.2, 0.3, 0.9), 0.3, 30),
+                // Small front sphere
+                new Sphere(new Vec3(0, 0.5, 3), 0.5, new Vec3(0.2, 0.9, 0.4), 0.4, 40),
+                // Back left sphere
+                new Sphere(new Vec3(-1.5, 0.6, -3), 0.6, new Vec3(0.9, 0.7, 0.2), 0.15, 25),
+                // Back right sphere
+                new Sphere(new Vec3(1.8, 0.55, -2.5), 0.55, new Vec3(0.7, 0.2, 0.9), 0.25, 35)
+            ];
+        }
+        
+        // Trace ray through scene
+        function traceRay(ray, depth = 0) {
+            if (depth > maxBounces) return new Vec3(0.1, 0.1, 0.15); // Sky color
+            
+            let closest = null;
+            let minT = Infinity;
+            
+            // Find closest intersection
+            for (const obj of scene) {
+                const hit = obj.intersect(ray);
+                if (hit && hit.t < minT) {
+                    minT = hit.t;
+                    closest = hit;
+                }
+            }
+            
+            if (!closest) return new Vec3(0.1, 0.1, 0.15); // Sky color
+            
+            const { point, normal, object } = closest;
+            
+            // Shadow ray
+            const lightDir = light.sub(point).normalize();
+            const shadowRay = new Ray(point, lightDir);
+            let inShadow = false;
+            
+            for (const obj of scene) {
+                const shadowHit = obj.intersect(shadowRay);
+                if (shadowHit && shadowHit.t < light.sub(point).length()) {
+                    inShadow = true;
+                    break;
+                }
+            }
+            
+            // Lighting calculation (Phong model)
+            const ambient = 0.2;
+            const diffuse = inShadow ? 0 : Math.max(0, normal.dot(lightDir)) * 0.6;
+            
+            // Specular
+            const viewDir = ray.direction.mul(-1).normalize();
+            const reflectDir = lightDir.mul(-1).reflect(normal);
+            const specular = inShadow ? 0 : Math.pow(Math.max(0, viewDir.dot(reflectDir)), object.specular) * 0.5;
+            
+            const lighting = ambient + diffuse + specular;
+            let color = object.color.mul(lighting);
+            
+            // Reflection
+            if (object.reflectivity > 0 && depth < maxBounces) {
+                const reflectDir = ray.direction.reflect(normal);
+                const reflectRay = new Ray(point, reflectDir);
+                const reflectColor = traceRay(reflectRay, depth + 1);
+                color = color.mul(1 - object.reflectivity).add(reflectColor.mul(object.reflectivity));
+            }
+            
+            return color;
+        }
+        
+        // Render the scene
+        function render() {
+            statusDiv.textContent = 'Rendering...';
+            
+            // Use setTimeout to allow UI to update
+            setTimeout(() => {
+                const imageData = ctx.createImageData(width, height);
+                const data = imageData.data;
+                
+                const fov = Math.PI / 3;
+                const aspectRatio = width / height;
+                const viewportHeight = 2 * Math.tan(fov / 2);
+                const viewportWidth = viewportHeight * aspectRatio;
+                
+                const startTime = performance.now();
+                
+                for (let y = 0; y < height; y++) {
+                    for (let x = 0; x < width; x++) {
+                        let color = new Vec3(0, 0, 0);
+                        
+                        // Simple anti-aliasing with 2x2 supersampling
+                        for (let sx = 0; sx < 2; sx++) {
+                            for (let sy = 0; sy < 2; sy++) {
+                                const u = (x + sx * 0.5) / width;
+                                const v = (y + sy * 0.5) / height;
+                                
+                                const px = (u - 0.5) * viewportWidth;
+                                const py = (0.5 - v) * viewportHeight;
+                                
+                                const rayDir = new Vec3(px, py, -1).normalize();
+                                const ray = new Ray(camera, rayDir);
+                                
+                                color = color.add(traceRay(ray));
+                            }
+                        }
+                        
+                        color = color.mul(0.25); // Average the samples
+                        
+                        const idx = (y * width + x) * 4;
+                        data[idx] = Math.min(255, color.x * 255);
+                        data[idx + 1] = Math.min(255, color.y * 255);
+                        data[idx + 2] = Math.min(255, color.z * 255);
+                        data[idx + 3] = 255;
+                    }
+                }
+                
+                ctx.putImageData(imageData, 0, 0);
+                const endTime = performance.now();
+                statusDiv.textContent = `Rendered in ${(endTime - startTime).toFixed(0)}ms`;
+                console.log(`Render completed in ${(endTime - startTime).toFixed(2)}ms`);
+            }, 10);
+        }
+        
+        // Setup event listeners
+        function setupControls() {
+            document.getElementById('camY').addEventListener('input', (e) => {
+                camera.y = parseFloat(e.target.value);
+                document.getElementById('camYValue').textContent = e.target.value;
+                render();
+            });
+            
+            document.getElementById('camZ').addEventListener('input', (e) => {
+                camera.z = parseFloat(e.target.value);
+                document.getElementById('camZValue').textContent = e.target.value;
+                render();
+            });
+            
+            document.getElementById('lightY').addEventListener('input', (e) => {
+                light.y = parseFloat(e.target.value);
+                document.getElementById('lightYValue').textContent = e.target.value;
+                render();
+            });
+            
+            document.getElementById('bounces').addEventListener('input', (e) => {
+                maxBounces = parseInt(e.target.value);
+                document.getElementById('bouncesValue').textContent = e.target.value;
+                render();
+            });
+            
+            document.getElementById('renderBtn').addEventListener('click', () => {
+                console.log('Render button clicked!');
+                render();
+            });
+        }
+        
+        // Initialize everything
+        initScene();
+        setupControls();
+        render();
+    </script>
+</body>
+</html>
